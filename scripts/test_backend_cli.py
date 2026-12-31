@@ -130,9 +130,44 @@ def test_cuda_backend_request_has_clear_outcome(binary):
         assert "cuda activation calls:" in result.stdout
         assert "cuda attention calls:" in result.stdout
         assert "cpu attention fallback calls:" in result.stdout
+        assert "cuda kv write bytes:" in result.stdout
+        assert "cuda kv read bytes:" in result.stdout
     else:
         assert "Backend setup failed:" in combined
         assert "CUDA backend was not built" in combined or "CUDA device" in combined
+
+
+def test_inspect_tiny_cpu(binary):
+    result = run_cmd([
+        binary,
+        "inspect",
+        "models/tiny",
+        "--backend", "cpu",
+    ])
+    assert "backend: cpu" in result.stdout
+    assert "compute: cpu" in result.stdout
+
+
+def test_inspect_chat_cpu(binary):
+    chat_model = ROOT / "models" / "chat" / "Qwen2-0.5B-Instruct-Q8_0.gguf"
+    if not chat_model.exists():
+        return
+    result = run_cmd([
+        binary,
+        "inspect",
+        "models/chat",
+        "--backend", "cpu",
+    ])
+    assert "backend: cpu" in result.stdout
+    assert "compute: cpu" in result.stdout
+    assert "model.json not found" not in result.stderr
+
+
+def test_bench_help_lists_cuda_metrics(binary):
+    result = run_cmd([binary, "bench", "--help"])
+    assert "CUDA benchmark metrics:" in result.stdout
+    assert "cuda fallback:" in result.stdout
+    assert "cuda kv write/read bytes:" in result.stdout
 
 
 def test_cuda_info_has_clear_outcome(binary):
@@ -171,6 +206,12 @@ def main():
     print("PASS cpu_backend_rejects_device")
     test_generate_context_window_failure_has_trace(binary)
     print("PASS generate_context_window_failure_has_trace")
+    test_inspect_tiny_cpu(binary)
+    print("PASS inspect_tiny_cpu")
+    test_inspect_chat_cpu(binary)
+    print("PASS inspect_chat_cpu")
+    test_bench_help_lists_cuda_metrics(binary)
+    print("PASS bench_help_lists_cuda_metrics")
     test_cuda_backend_request_has_clear_outcome(binary)
     print("PASS cuda_backend_request_has_clear_outcome")
     test_cuda_info_has_clear_outcome(binary)

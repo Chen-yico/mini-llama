@@ -495,6 +495,19 @@ void PrintCudaExecutionSummary(const mini_llama::MiniLlamaModel& model,
     std::cout << indent << "cuda q4_1 Linear weights: " << uploaded_q4_1 << "/"
               << counts.q4_1 << "\n";
   }
+  const size_t q8_0_fallback =
+      counts.q8_0 >= uploaded_q8_0 ? counts.q8_0 - uploaded_q8_0 : 0;
+  const size_t q4_0_fallback =
+      counts.q4_0 >= uploaded_q4_0 ? counts.q4_0 - uploaded_q4_0 : 0;
+  const size_t q4_1_fallback =
+      counts.q4_1 >= uploaded_q4_1 ? counts.q4_1 - uploaded_q4_1 : 0;
+  if (q8_0_fallback + q4_0_fallback + q4_1_fallback > 0) {
+    std::cout << indent
+              << "cuda fallback: unsupported or missing quantized Linear "
+                 "weights use CPU path"
+              << " (Q8_0=" << q8_0_fallback << ", Q4_0=" << q4_0_fallback
+              << ", Q4_1=" << q4_1_fallback << ")\n";
+  }
 }
 
 void PrintCudaRuntimeSummary(const mini_llama::MiniLlamaModel& model,
@@ -507,6 +520,10 @@ void PrintCudaRuntimeSummary(const mini_llama::MiniLlamaModel& model,
             << mini_llama::ModelCudaAttentionCalls(model) << "\n";
   std::cout << indent << "cpu attention fallback calls: "
             << mini_llama::ModelCudaAttentionCpuFallbacks(model) << "\n";
+  std::cout << indent << "cuda kv write bytes: "
+            << mini_llama::ModelCudaKvCacheWriteBytes(model) << "\n";
+  std::cout << indent << "cuda kv read bytes: "
+            << mini_llama::ModelCudaKvCacheReadBytes(model) << "\n";
   std::cout << indent << "host->device copies: "
             << mini_llama::ModelCudaHostToDeviceCopies(model) << " ("
             << mini_llama::ModelCudaHostToDeviceBytes(model) << " bytes)\n";
@@ -932,6 +949,20 @@ int RunGenerate(int argc, char** argv) {
   return 0;
 }
 
+std::filesystem::path InspectManifestPath(const std::string& model_path) {
+  if (std::filesystem::is_directory(model_path)) {
+    return std::filesystem::path(model_path) / "model.json";
+  }
+  const std::filesystem::path file(model_path);
+  if (file.extension() == ".json") {
+    return file;
+  }
+  if (EndsWithGguf(model_path)) {
+    return {};
+  }
+  return file.parent_path() / "model.json";
+}
+
 int RunInspect(int argc, char** argv) {
   if (argc >= 3 && (std::string(argv[2]) == "-h" ||
                     std::string(argv[2]) == "--help")) {
@@ -979,59 +1010,25 @@ int RunInspect(int argc, char** argv) {
   if (!ValidateBackendOrPrint(backend_config)) {
     return 1;
   }
-  if (backend_config.kind == mini_llama::BackendKind::kCuda) {
-    mini_llama::MiniLlamaModel model = LoadWeightsFromPath(model_path);
-    if (!model.loaded) {
-      std::cerr << "Failed to load model: " << model.load_error << "\n";
-      return 1;
-    }
-    if (!PrepareCudaWeightsOrPrint(model, backend_config)) {
-      return 1;
-    }
-    PrintBackendInfo(backend_config);
-    PrintCudaExecutionSummary(model);
-    const std::string resolved = ResolveModelPath(model_path);
-    if (EndsWithGguf(resolved)) {
-      std::cout << "GGUF model loaded successfully\n";
-    }
-    return 0;
-  }
 
-  std::filesystem::path json_path;
-  std::filesystem::path bin_path;
-  if (std::filesystem::is_directory(model_path)) {
-    json_path = std::filesystem::path(model_path) / "model.json";
-    bin_path = std::filesystem::path(model_path) / "model.bin";
-  } else {
-    const std::filesystem::path file(model_path);
-    if (file.extension() == ".json") {
-      json_path = file;
-      bin_path = file.parent_path() / "model.bin";
-    } else {
-      json_path = file.parent_path() / "model.json";
-      bin_path = file;
-    }
-  }
-
-  if (!std::filesystem::exists(json_path)) {
-    std::cerr << "model.json not found: " << json_path.string() << "\n";
-    return 1;
-  }
-  if (!mini_llama::InspectModel(json_path.string())) {
-    return 1;
-  }
-  if (!std::filesystem::exists(bin_path)) {
-    std::cerr << "model.bin not found: " << bin_path.string() << "\n";
+  const std::filesystem::path json_path = InspectManifestPath(model_path);
+  if (!json_path.empty() && std::filesystem::exists(json_path) &&
+      !mini_llama::InspectModel(json_path.string())) {
     return 1;
   }
 
-  mini_llama::MiniLlamaModel model =
-      mini_llama::LoadModel(json_path.string(), bin_path.string());
+  mini_llama::MiniLlamaModel model = LoadWeightsFromPath(model_path);
   if (!model.loaded) {
     std::cerr << "Failed to load model: " << model.load_error << "\n";
     return 1;
   }
+  if (!PrepareCudaWeightsOrPrint(model, backend_config)) {
+    return 1;
+  }
   PrintBackendInfo(backend_config);
+  if (backend_config.kind == mini_llama::BackendKind::kCuda) {
+    PrintCudaExecutionSummary(model);
+  }
   return 0;
 }
 
@@ -1074,7 +1071,20 @@ void PrintBenchUsage(const char* prog) {
       << "  --verbose             Print debug dumps after each step\n"
       << "  --backend cpu|cuda    Execution backend (default: cpu)\n"
       << "  --device <n>          CUDA device id for --backend cuda\n"
-      << "  -h, --help            Show this help\n";
+      << "  -h, --help            Show this help\n"
+      << "\n"
+      << "CUDA benchmark metrics:\n"
+      << "  uploaded weights: CUDA-resident Linear weights loaded before "
+         "inference\n"
+      << "  cuda Linear/activation/attention calls: GPU kernel coverage during "
+         "forward\n"
+      << "  cpu attention fallback calls: attention steps that returned to "
+         "CPU\n"
+      << "  cuda kv write/read bytes: KV cache traffic kept on the GPU\n"
+      << "  host->device / device->host copies: runtime transfer count and "
+         "bytes\n"
+      << "  cuda fallback: unsupported or missing quantized Linear weights "
+         "running on CPU\n";
 }
 
 int RunBench(int argc, char** argv) {
@@ -1492,22 +1502,16 @@ int RunChat(int argc, char** argv) {
   term.PrintMessage("mini-llama chat");
   term.PrintMessage("backend: " +
                     mini_llama::BackendKindName(backend_config.kind));
-  term.PrintMessage(mini_llama::BackendExecutionNote(backend_config));
   if (backend_config.kind == mini_llama::BackendKind::kCuda) {
-    std::ostringstream cuda_summary;
-    cuda_summary << "uploaded weights: "
-                 << mini_llama::ModelCudaUploadedWeightCount(model);
-    term.PrintMessage(cuda_summary.str());
+    term.PrintMessage("cuda: " +
+                      mini_llama::CudaDeviceSummary(backend_config.device_id));
+    PrintCudaExecutionSummary(model);
   }
+  term.PrintMessage(mini_llama::BackendExecutionNote(backend_config));
   term.PrintMessage("Type /help for commands, /exit to quit.\n");
-  if (EndsWithGguf(resolved_path)) {
-    term.PrintMessage("CPU Forward on GGUF weights (dequantized to F32).\n");
-  } else {
-    term.PrintMessage("CPU Forward on synthetic F32 weights.");
-    if (config.max_seq_len <= 256) {
-      term.PrintMessage(
-          "Tiny teaching model: random weights, small context window.\n");
-    }
+  if (chat_template.empty() && config.max_seq_len <= 256) {
+    term.PrintMessage(
+        "Tiny teaching model: random weights, small context window.\n");
   }
 
   mini_llama::MiniLlamaContext ctx(&model);
@@ -1551,8 +1555,8 @@ int RunChat(int argc, char** argv) {
       continue;
     }
 
-    mini_llama::RequestContext request =
-        mini_llama::StartRequest("run", "cpu", resolved_path);
+    mini_llama::RequestContext request = mini_llama::StartRequest(
+        "run", mini_llama::BackendKindName(backend_config.kind), resolved_path);
 
     std::vector<mini_llama::ChatMessage> candidate_messages = session.messages;
     candidate_messages.push_back({"user", input});
