@@ -728,7 +728,7 @@ python3 scripts/compare_logits.py \
 
 ## CUDA Backend 总览
 
-CPU 路径已经覆盖 GGUF 解析、BPE 分词、基础算子、多线程、量化和 Python logits 对齐。这些结果是 CUDA 路径的正确性底座。CUDA 侧复用同一套 Transformer 拓扑，只把计算密集的算子换成 GPU 实现，再拿 CPU logits 做数值对照。遇到不支持的量化类型、异常维度或显存不够时，计算可以退回 CPU。
+CPU 路径已经覆盖 GGUF 解析、BPE 分词、基础算子、多线程、量化和 Python logits 对齐。这些结果是 CUDA 路径的正确性底座。CUDA 侧复用同一套 Transformer 拓扑，只把计算密集的算子换成 GPU 实现，再拿 CPU logits 做数值对照。权重上传成功后，decode 只走显存常驻路径；缺权重或遇到不支持的类型时直接抛异常。
 
 后端入口在 `include/mini_llama/backend.h`：
 
@@ -748,9 +748,9 @@ struct BackendConfig {
 
 CPU decode 全程留在内存里：embedding、RMSNorm、QKV、RoPE、KV cache、attention、FFN、final norm、lm_head、sampler 都不跨设备。切到 CUDA 之后，这条骨架不变，只是中间张量换成 `CudaTensor`。embedding、QKV、RoPE、KV 写入、attention、FFN 和 lm_head 都留在显存里，只有最终 logits 做一次 device-to-host，再交给 CPU sampler。采样本身很轻，不值得为它再写一套 GPU 采样。
 
-模型加载后如果请求了量化，会先改 CPU 上的权重，再调用 `UploadModelWeightsToCuda()`。F32、Q8_0、Q4_0、Q4_1 的 Linear 权重，以及 embedding、RMSNorm 和 bias，按名字上传到显存。CPU 侧的原权重还留着，fallback 和对照都能用。
+模型加载后如果请求了量化，会先改 CPU 上的权重，再调用 `UploadModelWeightsToCuda()`。F32、Q8_0、Q4_0、Q4_1 的 Linear 权重，以及 embedding、RMSNorm 和 bias，按名字上传到显存。CPU 侧的原权重还留着，方便和 CUDA logits 对照。
 
-`forward.cc` 里设备路径的入口是这些函数，输入和输出都是 `CudaTensor`：
+`src/forward_cuda.cc` 里设备路径的入口是这些函数，输入和输出都是 `CudaTensor`：
 
 - `EmbedTokenDevice`
 - `ForwardRmsNormDevice`
@@ -771,10 +771,12 @@ CPU decode 全程留在内存里：embedding、RMSNorm、QKV、RoPE、KV cache�
 | cuda activation calls | RMSNorm、RoPE、激活函数等 CUDA 调用次数 |
 | cuda attention calls | 在 GPU 上执行 attention 的次数 |
 | cpu attention fallback calls | 退回 CPU 执行 attention 的次数 |
+| cuda kv write bytes | 写入 GPU KV cache 的字节数 |
+| cuda kv read bytes | 从 GPU KV cache 读出的字节数 |
 | host->device copies | 运行时从内存拷到显存的次数和字节数 |
 | device->host copies | 运行时从显存拷回内存的次数和字节数 |
 
-`uploaded weights` 偏少，说明有权重没上去，后面的计算会退回 CPU。`cpu attention fallback calls` 不为 0，说明 attention 没留在显存。decode 过程中 `host->device copies` 持续增加，说明中间结果在 PCIe 上来回搬。Q8_0 且 attention fallback 为 0 时，decode 主路径才算显存常驻。
+`uploaded weights` 偏少，说明有权重没上去；权重一旦标记为已上传，后续计算不会再退回 CPU。`cpu attention fallback calls` 不为 0，说明 attention 没留在显存。decode 过程中 `host->device copies` 持续增加，说明中间结果在 PCIe 上来回搬。Q8_0 且 attention fallback 为 0 时，decode 主路径才算显存常驻。
 
 和 llama.cpp 的对应关系保持在这一层：`BackendKind::kCuda` 对后端选择，`CudaDeviceBuffer` 对设备显存，`CudaTensor` 对常驻张量，`UploadModelWeightsToCuda` 对权重上显存，CUDA Linear / activation kernel 对 matmul 和逐元素算子，`CudaKvCache` 对 GPU KV cache，CUDA attention decode 对注意力 kernel，运行时计数对 backend profiling。
 
@@ -832,6 +834,8 @@ mini-llama/
 │   ├── gguf_loader.h       GGUF → MiniLlamaModel
 │   ├── gguf_tokenizer.h    从 GGUF metadata 加载
 │   ├── kv_cache.h          4D KV Cache
+│   ├── quant.h             Q8_0 / Q4_0 / Q4_1 量化与反量化
+│   ├── quantized_tensor.h  QuantType + block 布局
 │   ├── model.h             ModelConfig + LayerWeights
 │   ├── loader.h            JSON+BIN ParseManifest / LoadModel / inspect
 │   ├── context.h           MiniLlamaContext 会话状态
@@ -839,6 +843,14 @@ mini-llama/
 │   ├── forward.h           ForwardToken / ForwardBatch
 │   ├── sampler.h           SamplingParams + MiniSampler
 │   ├── debug.h             BenchmarkResult + dump helpers
+│   ├── backend.h           cpu|cuda 后端选择
+│   ├── cuda_runtime.h      设备信息与 CUDA runtime
+│   ├── cuda_tensor.h       显存常驻张量
+│   ├── cuda_matmul.h       CUDA F32 matmul / Linear
+│   ├── cuda_quant.h        CUDA Q8_0 / Q4_0 / Q4_1 Linear
+│   ├── cuda_ops.h          CUDA RMSNorm / RoPE / 激活
+│   ├── cuda_kv_cache.h     GPU KV cache
+│   ├── cuda_attention.h    CUDA attention decode
 │   ├── radix_tree.h        压缩前缀树
 │   ├── request_context.h   请求级 trace
 │   ├── chat.h              ChatSession + prefix_cache
@@ -865,8 +877,11 @@ mini-llama/
 │   ├── test_golden.py
 │   ├── test_backend_cli.py
 │   ├── test_cuda_chat_smoke.py
+│   ├── test_quant_cli.py
+│   ├── test_mvp.py
+│   ├── test_cuda_asan.sh
 │   └── run_cuda_benchmarks.py
-├── src/                    对应实现
+├── src/                    对应实现，CUDA 设备路径在 forward_cuda.cc
 └── tests/
     ├── test_tensor.cc / test_ops.cc
     ├── test_tokenizer.cc / test_gguf_tokenizer.cc
@@ -881,7 +896,8 @@ mini-llama/
     ├── test_gguf.cc
     ├── test_gguf_loader.cc
     ├── test_debug.cc
-    └── test_quant.cc
+    ├── test_quant.cc
+    └── test_cuda_*.cc
 ```
 
 ## Forward 主链路
@@ -897,7 +913,7 @@ mini-llama/
 
 GQA：`kv_head = q_head / (n_heads / n_kv_heads)`。Attention 点积后除以 `sqrt(head_dim)`，多头之间用 `ParallelFor` 无锁并行。
 
-本仓库只走 **CPU**。Q8_0 / Q4_0 / Q4_1 权重会在 CPU 上按块反量化后参与计算；`bench --quant` 可把已加载的 Linear 权重临时转成 Q8_0 / Q4_0。CUDA device-resident 路径未接入。
+默认构建走 **CPU**。Q8_0 / Q4_0 / Q4_1 权重会在 CPU 上按块参与计算；`bench --quant` 可把已加载的 Linear 权重临时转成 Q8_0 / Q4_0。打开 `-DMINI_LLAMA_CUDA=ON` 后，`--backend cuda` 走 `src/forward_cuda.cc` 的显存常驻路径。
 
 ## Sampler
 
@@ -964,6 +980,15 @@ GQA：`kv_head = q_head / (n_heads / n_kv_heads)`。Attention 点积后除以 `s
 | `step-07-chat` | ChatSession + PromptBuilder + Terminal + `run` |
 | `step-07-loader` | JSON+BIN Loader（五道校验 + inspect） |
 | `step-08-gguf-reader` | GGUF v3 Reader + `inspect-gguf` |
+| `real-model-smoke` | 真实 Qwen2 GGUF 接入与 CLI smoke |
+| `benchmark` | `bench` 测量 prefill / decode 与权重内存 |
+| `Q80-quantization` | Q8_0 量化 Linear |
+| `Q40-quantization` | Q4_0 量化 Linear |
+| `Matmul-Dispatch-design` | naive / threaded / SIMD Matmul 分发 |
+| `thread_pool` | 线程池与多线程 Matmul |
+| `simd-simple` | SIMD 点积入门 |
+| `python_reference` | Python 参考实现与 golden logits 对齐 |
+| `cuda_backend` | CUDA Backend 总览与显存常驻 decode |
 
 ## Chat 与 PromptBuilder
 

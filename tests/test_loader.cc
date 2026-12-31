@@ -243,6 +243,76 @@ static bool TestLoaderRejectsFractionalTensorShape() {
   return true;
 }
 
+static size_t CudaResidentWeightBytes(const MiniLlamaModel& model) {
+  auto bytes_for = [](const QuantizedTensor& weight) -> size_t {
+    if (weight.type != QuantType::kF32) {
+      return 0;
+    }
+    return weight.f32_data.size() * sizeof(float);
+  };
+  auto tensor_bytes = [](const Tensor& tensor) -> size_t {
+    return tensor.data.size() * sizeof(float);
+  };
+
+  size_t bytes = tensor_bytes(model.token_embedding) +
+                 tensor_bytes(model.final_norm) + bytes_for(model.lm_head);
+  for (const auto& layer : model.layers) {
+    bytes += tensor_bytes(layer.attention_norm);
+    bytes += bytes_for(layer.wq);
+    bytes += bytes_for(layer.wk);
+    bytes += bytes_for(layer.wv);
+    bytes += tensor_bytes(layer.bq);
+    bytes += tensor_bytes(layer.bk);
+    bytes += tensor_bytes(layer.bv);
+    bytes += bytes_for(layer.wo);
+    bytes += tensor_bytes(layer.ffn_norm);
+    bytes += bytes_for(layer.w_gate);
+    bytes += bytes_for(layer.w_up);
+    bytes += bytes_for(layer.w_down);
+  }
+  return bytes;
+}
+
+static bool TestModelCudaWeightStorageState() {
+  MiniLlamaModel model =
+      LoadModel("models/tiny/model.json", "models/tiny/model.bin");
+  MINI_LLAMA_ASSERT_TRUE(model.loaded);
+  MINI_LLAMA_ASSERT_TRUE(!ModelHasCudaWeights(model));
+  MINI_LLAMA_ASSERT_EQ(ModelCudaUploadedWeightCount(model), 0);
+  MINI_LLAMA_ASSERT_EQ(ModelCudaMemoryBytes(model), 0);
+
+  if (!CudaRuntimeBuilt()) {
+    bool threw = false;
+    try {
+      UploadModelWeightsToCuda(model, 0);
+    } catch (const std::runtime_error& e) {
+      threw = true;
+      MINI_LLAMA_ASSERT_TRUE(
+          std::string(e.what()).find("CUDA backend was not built") !=
+          std::string::npos);
+    }
+    MINI_LLAMA_ASSERT_TRUE(threw);
+    MINI_LLAMA_ASSERT_TRUE(!ModelHasCudaWeights(model));
+    return true;
+  }
+
+  if (CudaDeviceCount() == 0) {
+    return true;
+  }
+
+  UploadModelWeightsToCuda(model, 0);
+  MINI_LLAMA_ASSERT_TRUE(ModelHasCudaWeights(model));
+  MINI_LLAMA_ASSERT_EQ(ModelCudaUploadedWeightCount(model), 21);
+  MINI_LLAMA_ASSERT_EQ(ModelCudaMemoryBytes(model),
+                       CudaResidentWeightBytes(model));
+
+  ClearModelCudaWeights(model);
+  MINI_LLAMA_ASSERT_TRUE(!ModelHasCudaWeights(model));
+  MINI_LLAMA_ASSERT_EQ(ModelCudaUploadedWeightCount(model), 0);
+  MINI_LLAMA_ASSERT_EQ(ModelCudaMemoryBytes(model), 0);
+  return true;
+}
+
 static bool TestLoaderLoadsTinyWeights() {
   MiniLlamaModel model =
       LoadModel("models/tiny/model.json", "models/tiny/model.bin");
@@ -288,5 +358,7 @@ static struct LoaderTestRegistrar {
     RegisterTest("loader_rejects_fractional_tensor_shape",
                  TestLoaderRejectsFractionalTensorShape);
     RegisterTest("loader_loads_tiny_weights", TestLoaderLoadsTinyWeights);
+    RegisterTest("model_cuda_weight_storage_state",
+                 TestModelCudaWeightStorageState);
   }
 } loader_test_registrar;
