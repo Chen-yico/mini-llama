@@ -56,6 +56,8 @@ def run_command(args: list[str], *, name: str, timeout: int, check: bool = False
         args,
         cwd=ROOT,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         timeout=timeout,
@@ -89,6 +91,85 @@ def first_line(command: list[str], timeout: int = 30) -> str:
     return text.splitlines()[0] if text else ""
 
 
+def matching_line(command: list[str], needle: str, timeout: int = 30) -> str:
+    try:
+        result = run_command(command, name="probe", timeout=timeout)
+    except Exception as exc:
+        return f"unavailable: {exc}"
+    text = (result.stdout or result.stderr).strip()
+    if result.returncode != 0:
+        return f"unavailable: {text.splitlines()[-1] if text else result.returncode}"
+    for line in text.splitlines():
+        if needle.lower() in line.lower():
+            return line.strip()
+    return text.splitlines()[-1] if text else ""
+
+
+def compiler_banner(command: list[str], timeout: int = 30) -> str:
+    try:
+        result = run_command(command, name="probe", timeout=timeout)
+    except Exception as exc:
+        return f"unavailable: {exc}"
+    text = ((result.stdout or "") + "\n" + (result.stderr or "")).strip()
+    for line in text.splitlines():
+        stripped = line.strip()
+        if any(token in stripped for token in ("Microsoft", "clang", "gcc", "g++", "MSVC")):
+            return stripped
+    return text.splitlines()[0] if text else ""
+
+
+def detect_cxx(build_dir: Path) -> str:
+    if os.name != "nt":
+        return first_line(["c++", "--version"])
+    cache = build_dir / "CMakeCache.txt"
+    compiler = ""
+    if cache.exists():
+        linker = ""
+        for line in cache.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("CMAKE_CXX_COMPILER:"):
+                compiler = line.split("=", 1)[-1]
+            elif line.startswith("CMAKE_LINKER:"):
+                linker = line.split("=", 1)[-1]
+        if not compiler and linker:
+            candidate = Path(linker).with_name("cl.exe")
+            if candidate.exists():
+                compiler = str(candidate)
+    if compiler:
+        return compiler_banner([compiler])
+    return compiler_banner(["cl"])
+
+
+def resolve_binary(build_dir: Path, explicit: str) -> Path:
+    if explicit:
+        return Path(explicit).resolve()
+    candidates = [
+        build_dir / "mini-llama",
+        build_dir / "mini-llama.exe",
+        build_dir / "Release" / "mini-llama.exe",
+        build_dir / "RelWithDebInfo" / "mini-llama.exe",
+        build_dir / "Debug" / "mini-llama.exe",
+    ]
+    for path in candidates:
+        if path.exists():
+            return path.resolve()
+    return (build_dir / "mini-llama").resolve()
+
+
+def detect_ctest_config(build_dir: Path, explicit: str) -> str:
+    if explicit:
+        return explicit
+    cache = build_dir / "CMakeCache.txt"
+    if not cache.exists():
+        return ""
+    text = cache.read_text(encoding="utf-8", errors="ignore")
+    if "CMAKE_GENERATOR:INTERNAL=Visual Studio" not in text:
+        return ""
+    for config in ("Release", "RelWithDebInfo", "Debug"):
+        if (build_dir / config / "mini-llama.exe").exists():
+            return config
+    return "Release"
+
+
 def collect_environment(binary: Path, build_dir: Path) -> dict[str, Any]:
     return {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -100,13 +181,13 @@ def collect_environment(binary: Path, build_dir: Path) -> dict[str, Any]:
         "os": platform.platform(),
         "python": sys.version.split()[0],
         "cmake": first_line(["cmake", "--version"]),
-        "cxx": first_line(["c++", "--version"]),
+        "cxx": detect_cxx(build_dir),
         "nvidia_smi": first_line([
             "nvidia-smi",
             "--query-gpu=name,memory.total,driver_version",
             "--format=csv,noheader",
         ]),
-        "nvcc": first_line(["bash", "-lc", "nvcc --version | tail -n 1"]),
+        "nvcc": matching_line(["nvcc", "--version"], "release"),
         "cuda_info": first_line([str(binary), "--cuda-info"]) if binary.exists() else "binary missing",
     }
 
@@ -260,14 +341,16 @@ def bench_command(binary: Path, case: BenchCase) -> list[str]:
     return command
 
 
-def run_ctests(build_dir: Path, timeout: int, skip_tests: bool) -> list[CommandResult]:
+def run_ctests(build_dir: Path, timeout: int, skip_tests: bool, config: str) -> list[CommandResult]:
     if skip_tests:
         return []
+    config_args = ["-C", config] if config else []
     commands = [
         ("targeted correctness", [
             "ctest",
             "--test-dir",
             str(build_dir),
+            *config_args,
             "-R",
             "cuda_quant_q4|cuda_forward_q4|cuda_forward_quant|cuda_forward_device_resident|cuda_forward_attention|cuda-chat-smoke",
             "--output-on-failure",
@@ -276,6 +359,7 @@ def run_ctests(build_dir: Path, timeout: int, skip_tests: bool) -> list[CommandR
             "ctest",
             "--test-dir",
             str(build_dir),
+            *config_args,
             "--output-on-failure",
         ]),
     ]
@@ -298,13 +382,21 @@ def run_benchmarks(binary: Path, cases: list[BenchCase], timeout: int, skip_cuda
         case.metrics = parse_benchmark_stdout(result.stdout)
 
 
-def load_m10_baseline() -> dict[str, float]:
+def load_m10_baseline() -> dict[str, Any]:
     baseline_path = ROOT / "docs" / "benchmarks" / "2026-05-20-cuda-v2-m10.md"
-    text = baseline_path.read_text(encoding="utf-8") if baseline_path.exists() else ""
+    if not baseline_path.exists():
+        return {
+            "tiny_cuda_decode_tok_s": None,
+            "chat_cuda_decode_tok_s": None,
+            "source": "missing",
+        }
+    text = baseline_path.read_text(encoding="utf-8")
+    tiny = re.search(r"tiny CUDA decode tok/s\s*\|\s*([0-9.]+)", text)
+    chat = re.search(r"chat CUDA decode tok/s\s*\|\s*([0-9.]+)", text)
     return {
-        "tiny_cuda_decode_tok_s": 127.37,
-        "chat_cuda_decode_tok_s": 0.53,
-        "source": str(baseline_path.relative_to(ROOT)) if text else "missing",
+        "tiny_cuda_decode_tok_s": float(tiny.group(1)) if tiny else None,
+        "chat_cuda_decode_tok_s": float(chat.group(1)) if chat else None,
+        "source": str(baseline_path.relative_to(ROOT)),
     }
 
 
@@ -429,22 +521,25 @@ def build_markdown(env: dict[str, Any], ctests: list[CommandResult], cases: list
 
     lines.extend(["", "## M10 Baseline 对比", ""])
     compare_rows = []
-    if tiny_cuda and not tiny_cuda.skipped:
-        compare_rows.append([
-            "tiny CUDA decode tok/s",
-            baseline["tiny_cuda_decode_tok_s"],
-            format_float(metric(tiny_cuda, "tokens_per_sec_decode")),
-            format_float(ratio(metric(tiny_cuda, "tokens_per_sec_decode"), baseline["tiny_cuda_decode_tok_s"])),
-        ])
-    if chat_cuda and not chat_cuda.skipped:
-        compare_rows.append([
-            "chat CUDA decode tok/s",
-            baseline["chat_cuda_decode_tok_s"],
-            format_float(metric(chat_cuda, "tokens_per_sec_decode")),
-            format_float(ratio(metric(chat_cuda, "tokens_per_sec_decode"), baseline["chat_cuda_decode_tok_s"])),
-        ])
-    lines.append(markdown_table(["指标", "M10", "current", "current/M10"], compare_rows) if compare_rows else "CUDA case 被跳过，M10 对比待远程运行。")
-    lines.append(f"\nbaseline source: `{baseline['source']}`")
+    if baseline["source"] == "missing":
+        lines.append("本仓库没有 M10 baseline 文件，跳过对比。")
+    else:
+        if tiny_cuda and not tiny_cuda.skipped and baseline["tiny_cuda_decode_tok_s"] is not None:
+            compare_rows.append([
+                "tiny CUDA decode tok/s",
+                baseline["tiny_cuda_decode_tok_s"],
+                format_float(metric(tiny_cuda, "tokens_per_sec_decode")),
+                format_float(ratio(metric(tiny_cuda, "tokens_per_sec_decode"), baseline["tiny_cuda_decode_tok_s"])),
+            ])
+        if chat_cuda and not chat_cuda.skipped and baseline["chat_cuda_decode_tok_s"] is not None:
+            compare_rows.append([
+                "chat CUDA decode tok/s",
+                baseline["chat_cuda_decode_tok_s"],
+                format_float(metric(chat_cuda, "tokens_per_sec_decode")),
+                format_float(ratio(metric(chat_cuda, "tokens_per_sec_decode"), baseline["chat_cuda_decode_tok_s"])),
+            ])
+        lines.append(markdown_table(["指标", "M10", "current", "current/M10"], compare_rows) if compare_rows else "CUDA case 被跳过，或 baseline 里没有可解析的数字。")
+        lines.append(f"\nbaseline source: `{baseline['source']}`")
 
     lines.extend(["", "## 原始命令输出", ""])
     for result in ctests:
@@ -479,8 +574,8 @@ def build_markdown(env: dict[str, Any], ctests: list[CommandResult], cases: list
     lines.extend([
         "## 结论",
         "",
-        "- 本报告覆盖环境、正确性、CPU/CUDA benchmark、CUDA runtime 统计和 M10 baseline 对比。",
-        "- 完整 CUDA 结果以远程 NVIDIA GPU 机器运行为准。",
+        "- 本报告覆盖环境、正确性、CPU/CUDA benchmark 和 CUDA runtime 统计。",
+        "- 数字只代表本次运行的机器和构建配置。",
     ])
     return "\n".join(lines) + "\n"
 
@@ -552,6 +647,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run mini-llama CUDA v2 benchmark matrix")
     parser.add_argument("--build-dir", default="build-cuda", help="CMake build directory containing mini-llama")
     parser.add_argument("--binary", default="", help="Optional path to mini-llama binary")
+    parser.add_argument("--config", default="", help="CTest config for multi-config generators, e.g. Release")
     parser.add_argument("--out", required=True, help="Markdown report path")
     parser.add_argument("--prompt", default="hello")
     parser.add_argument("--seed", type=int, default=1)
@@ -569,15 +665,15 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     build_dir = (ROOT / args.build_dir).resolve() if not Path(args.build_dir).is_absolute() else Path(args.build_dir)
-    binary = Path(args.binary) if args.binary else build_dir / "mini-llama"
-    binary = binary.resolve()
+    binary = resolve_binary(build_dir, args.binary)
     out = (ROOT / args.out).resolve() if not Path(args.out).is_absolute() else Path(args.out)
 
     if not binary.exists():
         raise FileNotFoundError(f"mini-llama binary missing: {binary}")
 
     env = collect_environment(binary, build_dir)
-    ctests = run_ctests(build_dir, args.timeout, args.skip_tests)
+    ctests = run_ctests(build_dir, args.timeout, args.skip_tests,
+                        detect_ctest_config(build_dir, args.config))
     cases = make_cases(args)
     run_benchmarks(binary, cases, args.timeout, args.skip_cuda)
 
