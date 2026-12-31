@@ -798,9 +798,47 @@ cmake --build build-cuda -j4
 ctest --test-dir build-cuda --output-on-failure
 ./build-cuda/mini-llama --cuda-info
 ./build-cuda/mini-llama bench models/chat --backend cuda -p hello -n 8
+python3 scripts/run_cuda_benchmarks.py --build-dir build-cuda --out artifacts/cuda-benchmark.md
+```
+
+Windows 上 Visual Studio 生成器要用：
+
+```powershell
+cmake -S . -B build-cuda -DMINI_LLAMA_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89
+cmake --build build-cuda --config Release -j4
+ctest --test-dir build-cuda -C Release --output-on-failure
+.\build-cuda\Release\mini-llama.exe --cuda-info
+.\build-cuda\Release\mini-llama.exe bench models/chat --backend cuda -p hello -n 8
+python scripts/run_cuda_benchmarks.py --build-dir build-cuda --config Release --out artifacts/cuda-benchmark.md
 ```
 
 CPU 构建上，`--backend cpu` 应打印 `backend: cpu` 和 `compute: cpu`。`--backend cuda` 与 `--cuda-info` 会说明 CUDA 后端没有编进来。CUDA 构建上，`uploaded weights`、`cuda attention calls` 和 `cpu attention fallback calls` 用来确认 decode 有没有留在显存里。
+
+下面是 2026-12-31 在本机跑出来的结果。机器是 Windows 11、Visual Studio 2022、MSVC 19.42.34433、CUDA 12.8.61、NVIDIA GeForce RTX 4060 Laptop GPU（8188 MiB，compute capability 8.9，驱动 572.42）。CUDA 构建是 Release，`CMAKE_CUDA_ARCHITECTURES=89`。仓库里当时只有 `models/tiny` 和 `models/chat/Qwen2-0.5B-Instruct-Q8_0.gguf`，没有另外的 Q4_0 真实模型文件。
+
+CUDA Release 全量 CTest：`24/24` 通过。
+
+CPU 与 CUDA 的 greedy logits 对照，用同一份 CUDA 可执行文件分别跑 `--backend cpu` 和 `--backend cuda`，再逐步比较 dump 出来的 `logits_step*.bin`：
+
+| 模型 | 命令 | 步数 | max abs | max rel（abs cpu >= 1e-3） | greedy token |
+| --- | --- | --- | --- | --- | --- |
+| tiny F32 | `generate -p hello -n 16 --seed 1` | 21 | `1.04e-7` | `4.02e-5` | 一致 |
+| Qwen2-0.5B Q8_0 | `generate --model models/chat -p hello -n 8 --seed 1` | 8 | `3.91e-5` | `9.77e-3` | 一致 |
+
+`inspect --backend cuda` 显示 tiny 上传 21 个权重、132224 bytes、F32 Linear `15/15`；chat 上传 291 个权重、1469554176 bytes（1401.48 MB）、F32 Linear `1/169`、Q8_0 Linear `168/168`。
+
+`scripts/run_cuda_benchmarks.py` 默认矩阵，prompt=`hello`，seed=`1`：
+
+| case | backend | n | generated | prefill ms | decode ms | decode tok/s |
+| --- | --- | --- | --- | --- | --- | --- |
+| tiny F32 | cpu | 128 | 122 | 0.26 | 5.36 | 22564.94 |
+| tiny F32 | cuda | 128 | 122 | 108.80 | 1422.73 | 85.05 |
+| chat Q8_0 | cpu | 32 | 32 | 421.65 | 12726.73 | 2.44 |
+| chat Q8_0 | cuda | 32 | 32 | 96.25 | 1409.05 | 22.00 |
+| tiny Q4_0 | cpu | 32 | 32 | 0.57 | 3.11 | 9959.52 |
+| tiny Q4_0 | cuda | 32 | 32 | 5.23 | 19.31 | 1605.35 |
+
+tiny 的 `max_seq_len` 是 128，prompt 占 6 个 token，所以 `-n 128` 实际生成 122 个 token。三条 CUDA case 的 `cpu attention fallback calls` 都是 0，运行期 `host->device copies` 都是 0。chat CUDA 的 decode 是 22.00 tok/s，同一台机器上 CPU 是 2.44 tok/s。tiny 模型太小，kernel 启动开销占主导，CUDA decode 比 CPU 慢。这些数字只代表这次本机 Release 运行。
 
 ## Q4_0 本章验证
 
