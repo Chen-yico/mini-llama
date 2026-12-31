@@ -2,5 +2,7 @@ build/
 build-*/
 compile_commands.json
 artifacts/
+__pycache__/
+*.pyc
 Qwen2-0.5B-Instruct-Q8_0.gguf
 models/chat/*.gguf

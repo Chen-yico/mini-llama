@@ -142,6 +142,22 @@ if(Python3_Interpreter_FOUND)
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
   )
   add_test(
+    NAME mvp-regression
+    COMMAND ${CMAKE_COMMAND} -E env
+            MINI_LLAMA_BIN=$<TARGET_FILE:mini-llama>
+            ${Python3_EXECUTABLE}
+            ${CMAKE_SOURCE_DIR}/scripts/test_mvp.py
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  )
+  add_test(
+    NAME quant-cli-smoke
+    COMMAND ${CMAKE_COMMAND} -E env
+            MINI_LLAMA_BIN=$<TARGET_FILE:mini-llama>
+            ${Python3_EXECUTABLE}
+            ${CMAKE_SOURCE_DIR}/scripts/test_quant_cli.py
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  )
+  add_test(
     NAME cuda-chat-smoke
     COMMAND ${CMAKE_COMMAND} -E env
             MINI_LLAMA_BIN=$<TARGET_FILE:mini-llama>
